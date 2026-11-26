@@ -1,0 +1,18 @@
+[package]
+name = "minter"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.104"
+base64 = "0.23.1"
+cbor2 = "1.2.0"
+clap = "4.6.10"
+fido2-rs = { version = "0.6.0" }
+openssl = "0.10.82"
+reqwest = { version = "0.13.5", features = ["form", "json"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+tokio = { version = "1.54.1", features = ["full"] }
+uuid = "1.29.3"
+webauthn-rs-proto = "0.6.2"
