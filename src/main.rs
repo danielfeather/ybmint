@@ -1,4 +1,3 @@
-use anyhow::Ok;
 use base64::{
     Engine, alphabet,
     engine::{self},
@@ -8,8 +7,14 @@ use fido2_rs::{
     credentials::{CoseType::ES256, Credential},
     device::DeviceList,
 };
+use http_body_util::Full;
+use hyper::{Response, StatusCode, body::Bytes, server::conn::http1, service::service_fn};
+use hyper_util::rt::TokioIo;
+use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::{convert::Infallible, net::SocketAddr};
+use tokio::net::TcpListener;
 use webauthn_rs_proto::CreationChallengeResponse;
 
 #[derive(Debug, Deserialize)]
@@ -52,12 +57,105 @@ async fn main() -> anyhow::Result<()> {
     let user_id = std::env::var("USER_ID")?;
     let tenant_id = std::env::var("TENANT_ID")?;
 
-    let client = reqwest::Client::new();
+    let engine =
+        base64::engine::GeneralPurpose::new(&alphabet::URL_SAFE, engine::general_purpose::NO_PAD);
+
+    let client = reqwest::Client::builder()
+        .https_only(true)
+        .redirect(Policy::none())
+        .build()?;
+
+    let mut code_verifier: [u8; 32] = [0; 32];
+
+    openssl::rand::rand_bytes(&mut code_verifier)?;
+
+    let code_challenge = engine.encode(code_verifier);
+
+    let addr = SocketAddr::from(([127, 0, 0, 1], 0));
+
+    let listener = TcpListener::bind(addr).await?;
+    let local_addr = listener.local_addr()?;
+
+    let redirect_uri = format!("http://localhost:{}/callback", local_addr.port());
 
     let params = [
-        ("grant_type", "client_credentials"),
+        ("client_id", client_id.as_str()),
+        ("response_type", "code"),
+        ("code_challenge", code_challenge.as_str()),
+        ("code_challenge_method", "S256"),
+        ("redirect_uri", redirect_uri.as_str()),
         ("scope", "https://graph.microsoft.com/.default"),
     ];
+
+    let authorise_url =
+        format!("https://login.microsoftonline.com/{tenant_id}/oauth2/v2.0/authorize");
+
+    let authorise_url = reqwest::Url::parse_with_params(&authorise_url, params)?;
+
+    std::process::Command::new("open")
+        .arg(authorise_url.as_str())
+        .spawn()?;
+
+    println!("Listening on {}", listener.local_addr()?);
+
+    let mut code: Option<String> = None;
+
+    // We start a loop to continuously accept incoming connections
+    'conn: loop {
+        let (stream, _) = listener.accept().await?;
+
+        // Use an adapter to access something implementing `tokio::io` traits as if they implement
+        // `hyper::rt` IO traits.
+        let io = TokioIo::new(stream);
+
+        if let Err(err) = http1::Builder::new()
+            // `service_fn` converts our function in a `Service`
+            .serve_connection(
+                io,
+                service_fn(async move |req: hyper::Request<hyper::body::Incoming>| -> Result<Response<Full<Bytes>>, Infallible> {
+
+                    let uri = req.uri();
+
+                    if uri.path() != "/callback" {
+                        let mut response = Response::new(Full::new(Bytes::from("Not found")));
+
+                        *response.status_mut() = StatusCode::NOT_FOUND;
+
+                        return Ok(response);
+                    }
+
+                    let Some(query) = uri.query() else {
+                        let mut response = Response::new(Full::new(Bytes::from("No auth code provided")));
+
+                        *response.status_mut() = StatusCode::NOT_FOUND;
+
+                        return Ok(response);
+                    };
+
+                    let url = url::Url::parse(&uri.to_string()).unwrap();
+
+                    let Some((_, maybe_code)) = url.query_pairs().find(|pair| {
+                        pair.0 == "code"
+                    }) else {
+                        let mut response = Response::new(Full::new(Bytes::from("No auth code provided")));
+
+                        *response.status_mut() = StatusCode::NOT_FOUND;
+
+                        return Ok(response);
+                    };
+
+                    code = Some(maybe_code.into_owned());
+
+                    Ok(Response::new(Full::new(Bytes::from("Close this tab"))))
+                }),
+            )
+            .await
+        {
+            eprintln!("Error serving connection: {:?}", err);
+        }
+    }
+
+    drop(listener);
 
     let token: TokenRes = client
         .post(format!(
@@ -82,9 +180,6 @@ async fn main() -> anyhow::Result<()> {
         println!("Could not find FIDO2 device");
         return Ok(());
     };
-
-    let engine =
-        base64::engine::GeneralPurpose::new(&alphabet::URL_SAFE, engine::general_purpose::NO_PAD);
 
     let client_data = ClientData::new(
         engine.encode(creation_options.public_key.challenge),
@@ -114,7 +209,7 @@ async fn main() -> anyhow::Result<()> {
     let device = device.open()?;
 
     // PIN must be set if needed
-    device.make_credential(&mut credential, None)?;
+    device.make_credential(&mut credential, Some("4247"))?;
 
     let auth_data = credential.auth_data_raw().to_vec();
     let signature = credential.signature().to_vec();
